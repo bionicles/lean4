@@ -1,0 +1,4 @@
+excl: a=#[13, 14, 15, 16] inPlace=true b=[2, 2, 2, 2] inPlace=true
+shared: sa=#[10, 11, 12, 13, 14] sa'=#[13, 14, 15, 16, 17] copied=true
+sharedB: sb=[1, 1, 1, 1, 1] sb'=[2, 2, 2, 2, 2] copied=true
+noop shared: sameA=true sameB=true
