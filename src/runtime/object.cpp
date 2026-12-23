@@ -2459,6 +2459,142 @@ extern "C" LEAN_EXPORT obj_res lean_float_array_push(obj_arg a, double d) {
     return r;
 }
 
+extern "C" LEAN_EXPORT uint32_t lean_uint32_array_get_panic() {
+    lean_panic("Error: index out of bounds");
+    return 0;
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_uint32_array_set_panic(lean_obj_arg a) {
+    return lean_panic_fn(a, lean_mk_ascii_string_unchecked("Error: index out of bounds"));
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint32_array_mk(obj_arg a) {
+    usize sz             = lean_array_size(a);
+    obj_res r            = lean_alloc_sarray(sizeof(uint32_t), sz, sz);
+    object ** it         = lean_array_cptr(a);
+    object ** end        = it + sz;
+    lean_uint32_elem * d = lean_uint32_array_cptr(r);
+    for (; it != end; ++it, ++d) {
+        d->m_val = lean_unbox_uint32(*it);
+    }
+    lean_dec(a);
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint32_array_data(obj_arg a) {
+    usize sz             = lean_sarray_size(a);
+    obj_res r            = lean_alloc_array(sz, sz);
+    lean_uint32_elem * s = lean_uint32_array_cptr(a);
+    lean_uint32_elem * e = s + sz;
+    object ** dest       = lean_array_cptr(r);
+    for (; s != e; ++s, ++dest) {
+        *dest = lean_box_uint32(s->m_val);
+    }
+    lean_dec(a);
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint32_array_replicate(b_obj_arg n, uint32_t v) {
+    if (!lean_is_scalar(n)) lean_internal_panic_out_of_memory();
+    size_t sz            = lean_unbox(n);
+    object * r           = lean_alloc_sarray(sizeof(uint32_t), sz, sz);
+    lean_uint32_elem * d = lean_uint32_array_cptr(r);
+    if (v == 0) {
+        memset(d, 0, sz * sizeof(uint32_t));
+    } else {
+        for (size_t i = 0; i < sz; ++i) d[i].m_val = v;
+    }
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint32_array_push(obj_arg a, uint32_t v) {
+    object * r = lean_sarray_ensure_exclusive(lean_sarray_ensure_capacity(a, lean_sarray_size(a) + 1, /* exact */ false));
+    size_t & sz = lean_to_sarray(r)->m_size;
+    lean_uint32_array_cptr(r)[sz].m_val = v;
+    sz++;
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint32_array_append(obj_arg a, b_obj_arg b) {
+    size_t sza = lean_sarray_size(a);
+    size_t szb = lean_sarray_size(b);
+    if (szb == 0) return a;
+    size_t new_sz = sza + szb;
+    if (new_sz < sza) lean_internal_panic_out_of_memory();
+    object * r = lean_sarray_ensure_exclusive(lean_sarray_ensure_capacity(a, new_sz, /* exact */ false));
+    memcpy(lean_sarray_cptr(r) + sza * sizeof(uint32_t), lean_sarray_cptr(b), szb * sizeof(uint32_t));
+    lean_to_sarray(r)->m_size = new_sz;
+    return r;
+}
+
+extern "C" LEAN_EXPORT uint64_t lean_uint64_array_get_panic() {
+    lean_panic("Error: index out of bounds");
+    return 0;
+}
+
+extern "C" LEAN_EXPORT lean_obj_res lean_uint64_array_set_panic(lean_obj_arg a) {
+    return lean_panic_fn(a, lean_mk_ascii_string_unchecked("Error: index out of bounds"));
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint64_array_mk(obj_arg a) {
+    usize sz             = lean_array_size(a);
+    obj_res r            = lean_alloc_sarray(sizeof(uint64_t), sz, sz);
+    object ** it         = lean_array_cptr(a);
+    object ** end        = it + sz;
+    lean_uint64_elem * d = lean_uint64_array_cptr(r);
+    for (; it != end; ++it, ++d) {
+        d->m_val = lean_unbox_uint64(*it);
+    }
+    lean_dec(a);
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint64_array_data(obj_arg a) {
+    usize sz             = lean_sarray_size(a);
+    obj_res r            = lean_alloc_array(sz, sz);
+    lean_uint64_elem * s = lean_uint64_array_cptr(a);
+    lean_uint64_elem * e = s + sz;
+    object ** dest       = lean_array_cptr(r);
+    for (; s != e; ++s, ++dest) {
+        *dest = lean_box_uint64(s->m_val);
+    }
+    lean_dec(a);
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint64_array_replicate(b_obj_arg n, uint64_t v) {
+    if (!lean_is_scalar(n)) lean_internal_panic_out_of_memory();
+    size_t sz            = lean_unbox(n);
+    object * r           = lean_alloc_sarray(sizeof(uint64_t), sz, sz);
+    lean_uint64_elem * d = lean_uint64_array_cptr(r);
+    if (v == 0) {
+        memset(d, 0, sz * sizeof(uint64_t));
+    } else {
+        for (size_t i = 0; i < sz; ++i) d[i].m_val = v;
+    }
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint64_array_push(obj_arg a, uint64_t v) {
+    object * r = lean_sarray_ensure_exclusive(lean_sarray_ensure_capacity(a, lean_sarray_size(a) + 1, /* exact */ false));
+    size_t & sz = lean_to_sarray(r)->m_size;
+    lean_uint64_array_cptr(r)[sz].m_val = v;
+    sz++;
+    return r;
+}
+
+extern "C" LEAN_EXPORT obj_res lean_uint64_array_append(obj_arg a, b_obj_arg b) {
+    size_t sza = lean_sarray_size(a);
+    size_t szb = lean_sarray_size(b);
+    if (szb == 0) return a;
+    size_t new_sz = sza + szb;
+    if (new_sz < sza) lean_internal_panic_out_of_memory();
+    object * r = lean_sarray_ensure_exclusive(lean_sarray_ensure_capacity(a, new_sz, /* exact */ false));
+    memcpy(lean_sarray_cptr(r) + sza * sizeof(uint64_t), lean_sarray_cptr(b), szb * sizeof(uint64_t));
+    lean_to_sarray(r)->m_size = new_sz;
+    return r;
+}
+
 // =======================================
 // Array functions for generated code
 

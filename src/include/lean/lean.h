@@ -1729,6 +1729,191 @@ static inline lean_obj_res lean_float_array_set(lean_obj_arg a, b_lean_obj_arg i
     return lean_float_array_set_panic(a);
 }
 
+/* UInt32Array (special case of Array of Scalars, elem_size = 4) */
+
+/* Distinct struct types so TBAA proves element stores cannot alias lean_object::m_rc (int)
+   or lean_sarray_object::m_size (size_t), letting Clang hoist lean_is_exclusive out of loops. */
+typedef struct { uint32_t m_val; } lean_uint32_elem;
+typedef struct { uint64_t m_val; } lean_uint64_elem;
+
+LEAN_EXPORT lean_obj_res lean_uint32_array_mk(lean_obj_arg a);
+LEAN_EXPORT lean_obj_res lean_uint32_array_data(lean_obj_arg a);
+LEAN_EXPORT lean_obj_res lean_uint32_array_replicate(b_lean_obj_arg n, uint32_t v);
+LEAN_EXPORT lean_obj_res lean_uint32_array_push(lean_obj_arg a, uint32_t v);
+LEAN_EXPORT lean_obj_res lean_uint32_array_append(lean_obj_arg a, b_lean_obj_arg b);
+LEAN_EXPORT uint32_t lean_uint32_array_get_panic(void);
+LEAN_EXPORT lean_obj_res lean_uint32_array_set_panic(lean_obj_arg a);
+
+static inline lean_obj_res lean_mk_empty_uint32_array(b_lean_obj_arg capacity) {
+    if (LEAN_UNLIKELY(!lean_is_scalar(capacity))) lean_internal_panic_out_of_memory();
+    return lean_alloc_sarray(sizeof(uint32_t), 0, lean_unbox(capacity));
+}
+
+static inline lean_obj_res lean_uint32_array_size(b_lean_obj_arg a) {
+    return lean_box(lean_sarray_size(a));
+}
+
+static inline lean_uint32_elem * lean_uint32_array_cptr(b_lean_obj_arg a) {
+    return (lean_uint32_elem *)(lean_sarray_cptr(a)); // NOLINT
+}
+
+static inline uint32_t lean_uint32_array_uget(b_lean_obj_arg a, size_t i) {
+    assert(i < lean_sarray_size(a));
+    return lean_uint32_array_cptr(a)[i].m_val;
+}
+
+static inline uint32_t lean_uint32_array_fget(b_lean_obj_arg a, b_lean_obj_arg i) {
+    return lean_uint32_array_uget(a, lean_unbox(i));
+}
+
+static inline uint32_t lean_uint32_array_get(b_lean_obj_arg a, b_lean_obj_arg i) {
+    if (lean_is_scalar(i)) {
+        size_t idx = lean_unbox(i);
+        if (idx < lean_sarray_size(a)) {
+            return lean_uint32_array_uget(a, idx);
+        }
+    }
+    return lean_uint32_array_get_panic();
+}
+
+static inline lean_obj_res lean_uint32_array_uset(lean_obj_arg a, size_t i, uint32_t v) {
+    assert(i < lean_sarray_size(a));
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);
+    lean_uint32_array_cptr(r)[i].m_val = v;
+    return r;
+}
+
+static inline lean_obj_res lean_uint32_array_fset(lean_obj_arg a, b_lean_obj_arg i, uint32_t v) {
+    return lean_uint32_array_uset(a, lean_unbox(i), v);
+}
+
+static inline lean_obj_res lean_uint32_array_set(lean_obj_arg a, b_lean_obj_arg i, uint32_t v) {
+    if (lean_is_scalar(i)) {
+        size_t idx = lean_unbox(i);
+        if (idx < lean_sarray_size(a)) {
+            return lean_uint32_array_uset(a, idx, v);
+        }
+    }
+    return lean_uint32_array_set_panic(a);
+}
+
+static inline lean_obj_res lean_uint32_array_uswap(lean_obj_arg a, size_t i, size_t j) {
+    assert(i < lean_sarray_size(a) && j < lean_sarray_size(a));
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);
+    lean_uint32_elem * it = lean_uint32_array_cptr(r);
+    uint32_t tmp = it[i].m_val;
+    it[i].m_val = it[j].m_val;
+    it[j].m_val = tmp;
+    return r;
+}
+
+static inline lean_obj_res lean_uint32_array_pop(lean_obj_arg a) {
+    size_t sz = lean_sarray_size(a);
+    if (sz == 0) return a;
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);
+    lean_sarray_set_size(r, sz - 1);
+    return r;
+}
+
+static inline lean_obj_res lean_uint32_array_shrink(lean_obj_arg a, b_lean_obj_arg n) {
+    if (LEAN_UNLIKELY(!lean_is_scalar(n))) return a;
+    size_t new_sz = lean_unbox(n);
+    if (new_sz >= lean_sarray_size(a)) return a;
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);
+    lean_sarray_set_size(r, new_sz);
+    return r;
+}
+
+/* UInt64Array (special case of Array of Scalars, elem_size = 8) */
+
+LEAN_EXPORT lean_obj_res lean_uint64_array_mk(lean_obj_arg a);
+LEAN_EXPORT lean_obj_res lean_uint64_array_data(lean_obj_arg a);
+LEAN_EXPORT lean_obj_res lean_uint64_array_replicate(b_lean_obj_arg n, uint64_t v);
+LEAN_EXPORT lean_obj_res lean_uint64_array_push(lean_obj_arg a, uint64_t v);
+LEAN_EXPORT lean_obj_res lean_uint64_array_append(lean_obj_arg a, b_lean_obj_arg b);
+LEAN_EXPORT uint64_t lean_uint64_array_get_panic(void);
+LEAN_EXPORT lean_obj_res lean_uint64_array_set_panic(lean_obj_arg a);
+
+static inline lean_obj_res lean_mk_empty_uint64_array(b_lean_obj_arg capacity) {
+    if (LEAN_UNLIKELY(!lean_is_scalar(capacity))) lean_internal_panic_out_of_memory();
+    return lean_alloc_sarray(sizeof(uint64_t), 0, lean_unbox(capacity));
+}
+
+static inline lean_obj_res lean_uint64_array_size(b_lean_obj_arg a) {
+    return lean_box(lean_sarray_size(a));
+}
+
+static inline lean_uint64_elem * lean_uint64_array_cptr(b_lean_obj_arg a) {
+    return (lean_uint64_elem *)(lean_sarray_cptr(a)); // NOLINT
+}
+
+static inline uint64_t lean_uint64_array_uget(b_lean_obj_arg a, size_t i) {
+    assert(i < lean_sarray_size(a));
+    return lean_uint64_array_cptr(a)[i].m_val;
+}
+
+static inline uint64_t lean_uint64_array_fget(b_lean_obj_arg a, b_lean_obj_arg i) {
+    return lean_uint64_array_uget(a, lean_unbox(i));
+}
+
+static inline uint64_t lean_uint64_array_get(b_lean_obj_arg a, b_lean_obj_arg i) {
+    if (lean_is_scalar(i)) {
+        size_t idx = lean_unbox(i);
+        if (idx < lean_sarray_size(a)) {
+            return lean_uint64_array_uget(a, idx);
+        }
+    }
+    return lean_uint64_array_get_panic();
+}
+
+static inline lean_obj_res lean_uint64_array_uset(lean_obj_arg a, size_t i, uint64_t v) {
+    assert(i < lean_sarray_size(a));
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);
+    lean_uint64_array_cptr(r)[i].m_val = v;
+    return r;
+}
+
+static inline lean_obj_res lean_uint64_array_fset(lean_obj_arg a, b_lean_obj_arg i, uint64_t v) {
+    return lean_uint64_array_uset(a, lean_unbox(i), v);
+}
+
+static inline lean_obj_res lean_uint64_array_set(lean_obj_arg a, b_lean_obj_arg i, uint64_t v) {
+    if (lean_is_scalar(i)) {
+        size_t idx = lean_unbox(i);
+        if (idx < lean_sarray_size(a)) {
+            return lean_uint64_array_uset(a, idx, v);
+        }
+    }
+    return lean_uint64_array_set_panic(a);
+}
+
+static inline lean_obj_res lean_uint64_array_uswap(lean_obj_arg a, size_t i, size_t j) {
+    assert(i < lean_sarray_size(a) && j < lean_sarray_size(a));
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);
+    lean_uint64_elem * it = lean_uint64_array_cptr(r);
+    uint64_t tmp = it[i].m_val;
+    it[i].m_val = it[j].m_val;
+    it[j].m_val = tmp;
+    return r;
+}
+
+static inline lean_obj_res lean_uint64_array_pop(lean_obj_arg a) {
+    size_t sz = lean_sarray_size(a);
+    if (sz == 0) return a;
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);
+    lean_sarray_set_size(r, sz - 1);
+    return r;
+}
+
+static inline lean_obj_res lean_uint64_array_shrink(lean_obj_arg a, b_lean_obj_arg n) {
+    if (LEAN_UNLIKELY(!lean_is_scalar(n))) return a;
+    size_t new_sz = lean_unbox(n);
+    if (new_sz >= lean_sarray_size(a)) return a;
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);
+    lean_sarray_set_size(r, new_sz);
+    return r;
+}
+
 /* Strings */
 
 static inline lean_obj_res lean_alloc_string(size_t size, size_t capacity, size_t len) {

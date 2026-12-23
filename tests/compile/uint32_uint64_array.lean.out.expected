@@ -1,0 +1,7 @@
+rep32: [42, 42, 42, 42, 42] eq=true
+u32 swap+shrink: [5, 2, 3], in place: true
+u32 shared shrink: [1, 2] [1, 2, 3, 4, 5, 6], copied: true
+u32 append: [1, 2, 99, 99] size=4
+rep64: [4294967303, 4294967303, 4294967303] eq=true
+u64 uset+pop+shrink: [4294967306, 3735928559], in place: true
+u64 shared shrink: [4294967306, 8589934603] [4294967306, 8589934603, 12884901900, 17179869197, 21474836494, 25769803791], copied: true
