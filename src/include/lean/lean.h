@@ -1228,6 +1228,15 @@ static inline lean_object * lean_array_pop(lean_obj_arg a) {
     return r;
 }
 
+LEAN_EXPORT lean_obj_res lean_array_shrink_core(lean_obj_arg a, size_t new_sz);
+
+static inline lean_obj_res lean_array_shrink(lean_obj_arg a, b_lean_obj_arg n) {
+    if (LEAN_UNLIKELY(!lean_is_scalar(n))) return a;
+    size_t new_sz = lean_unbox(n);
+    if (new_sz >= lean_array_size(a)) return a;
+    return lean_array_shrink_core(a, new_sz);
+}
+
 static inline lean_object * lean_array_uswap(lean_obj_arg a, size_t i, size_t j) {
     lean_object * r   = lean_ensure_exclusive_array(a);
     lean_object ** it = lean_array_cptr(r);
@@ -1314,6 +1323,15 @@ static inline lean_obj_res lean_sarray_ensure_exclusive(lean_obj_arg a) {
     return r;
 }
 
+static inline lean_obj_res lean_sarray_shrink(lean_obj_arg a, b_lean_obj_arg n) {
+    if (LEAN_UNLIKELY(!lean_is_scalar(n))) return a;
+    size_t new_sz = lean_unbox(n);
+    if (new_sz >= lean_sarray_size(a)) return a;
+    lean_obj_res r = lean_sarray_ensure_exclusive(a);
+    lean_sarray_set_size(r, new_sz);
+    return r;
+}
+
 static inline lean_obj_res lean_sarray_mark_linear(lean_obj_arg a) {
     lean_object * r = lean_sarray_ensure_exclusive(a);
     lean_sarray_mark_linear_core(r);
@@ -1378,10 +1396,7 @@ LEAN_EXPORT lean_obj_res lean_byte_array_push(lean_obj_arg a, uint8_t b);
 LEAN_EXPORT lean_obj_res lean_byte_array_replicate(b_lean_obj_arg n, uint8_t v);
 
 static inline lean_obj_res lean_byte_array_shrink(lean_obj_arg a, b_lean_obj_arg n) {
-    if (!lean_is_scalar(n) || lean_unbox(n) >= lean_sarray_size(a)) return a;
-    lean_obj_res r = lean_sarray_ensure_exclusive(a);
-    lean_sarray_set_size(r, lean_unbox(n));
-    return r;
+    return lean_sarray_shrink(a, n);
 }
 
 static inline lean_object * lean_byte_array_uset(lean_obj_arg a, size_t i, uint8_t v) {
