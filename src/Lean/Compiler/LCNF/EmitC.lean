@@ -98,6 +98,25 @@ end ImpureType
 
 open ImpureType
 
+structure UnboxLayout where
+  hasTag   : Bool
+  maxObjs  : Nat
+  maxUSize : Nat
+  maxSSize : Nat
+  deriving BEq, Hashable, Inhabited
+
+def UnboxLayout.cTypeName (l : UnboxLayout) : String :=
+  s!"lean_unbox_ret_{if l.hasTag then 1 else 0}_{l.maxObjs}_{l.maxUSize}_{l.maxSSize}"
+
+structure UnboxFnInfo where
+  layout : UnboxLayout
+  ctors  : Array CtorInfo
+  deriving Inhabited
+
+structure UnboxCallSiteInfo where
+  fnInfo : UnboxFnInfo
+  deriving Inhabited
+
 structure Context where
   /--
   Declarations from the current module in topologically sorted order.
@@ -130,6 +149,35 @@ structure Context where
   currUniqParams : Array (Nat × FVarId) := #[]
   tailCallUniq : Std.HashMap FVarId FVarIdSet := {}
   currFallbackCName : Option String := none
+  /--
+  Local functions eligible for unboxed multi-value C struct returns (`___unbox`).
+  -/
+  unboxFns : NameMap UnboxFnInfo := {}
+  /--
+  When emitting a `___unbox` function body: its return layout and map of local return ctor fvars.
+  -/
+  currUnboxRetLayout? : Option UnboxLayout := none
+  currUnboxRetCtors   : Std.HashMap FVarId CtorInfo := {}
+  /--
+  In a caller body: non-escaping call-result fvars receiving an unboxed struct from `___unbox`.
+  -/
+  unboxCallVars : Std.HashMap FVarId UnboxFnInfo := {}
+  /--
+  Statically known active constructor for an unboxed call-result fvar (single-ctor or inside `.cases`).
+  -/
+  unboxKnownCtor : Std.HashMap FVarId CtorInfo := {}
+  /--
+  Map from any fvar (return-ctor or unboxed call-result) to its C struct type name.
+  -/
+  unboxVarCType : Std.HashMap FVarId String := {}
+  /--
+  For ownership-transfer `inc`/`dec` cancellation on unboxed call-result unpacks:
+  - `unboxIncReduce`: projected-field fvars whose first `.inc x n` is reduced by 1 (0 => skip).
+  - `unboxDecSkip`: per unboxed call-result fvar (paired with active ctor), object field indices
+    whose ownership was transferred directly to a projected var (skip `lean_dec(res.o[i])`).
+  -/
+  unboxIncReduce : Std.HashSet FVarId := {}
+  unboxDecSkip   : Std.HashMap FVarId (Std.HashSet Nat) := {}
 
 structure State where
   buf : String := ""
@@ -562,7 +610,7 @@ where
       if ← isTailCall code then
         return didChange
       else
-        declareVar decl.binderName decl.type
+        declareVar decl.fvarId decl.binderName decl.type
         go k true
     | .jp decl k =>
       declareParams decl.params
@@ -572,11 +620,14 @@ where
     | .cases .. | .return .. | .jmp .. | .unreach .. => return didChange
 
 
-  declareVar (binderName : Name) (type : Expr) : EmitM Unit := do
-    emit type.toCType; emit " "; emit binderName; emit "; "
+  declareVar (fvarId : FVarId) (binderName : Name) (type : Expr) : EmitM Unit := do
+    if let some tyName := (← read).unboxVarCType[fvarId]? then
+      emit tyName; emit " "; emit binderName; emit "; "
+    else
+      emit type.toCType; emit " "; emit binderName; emit "; "
 
   declareParams (ps : Array (Param .impure)) : EmitM Unit := do
-    ps.forM fun p => declareVar p.binderName p.type
+    ps.forM fun p => declareVar p.fvarId p.binderName p.type
 
 def emitLetDecl (decl : LetDecl .impure) : EmitM Unit := do
   match decl.value with
@@ -604,6 +655,15 @@ where
       emitCApp3 "lean_ctor_set" targetId i arg; emitLn ";"
 
   emitCtor (info : CtorInfo) (args : Array (Arg .impure)) : EmitM Unit := do
+    if let some layout := (← read).currUnboxRetLayout? then
+      if (← read).currUnboxRetCtors.contains decl.fvarId then
+        if layout.hasTag then
+          emit decl.binderName; emit ".tag = "; emit info.cidx; emitLn ";"
+        for h : i in 0...args.size do
+          emit decl.binderName; emit ".o["; emit i; emit "] = "; emit args[i]; emitLn ";"
+        for i in args.size...layout.maxObjs do
+          emit decl.binderName; emit ".o["; emit i; emitLn "] = lean_box(0);"
+        return ()
     if info.size == 0 && info.usize == 0 && info.ssize == 0 then do
       withEmitAssignment do emitCApp1 "lean_box" info.cidx
     else do
@@ -634,16 +694,29 @@ where
     emitCtorSetArgs decl.fvarId args
 
   emitOproj (i : Nat) (fvarId : FVarId) : EmitM Unit := do
-    withEmitAssignment do
-      emitCApp2 "lean_ctor_get" fvarId i
+    if (← read).unboxCallVars.contains fvarId then
+      withEmitAssignment do
+        emit fvarId; emit ".o["; emit i; emit "]"
+    else
+      withEmitAssignment do
+        emitCApp2 "lean_ctor_get" fvarId i
 
   emitUproj (i : Nat) (fvarId : FVarId) : EmitM Unit := do
-    withEmitAssignment do
-      emitCApp2 "lean_ctor_get_usize" fvarId i
+    if (← read).unboxCallVars.contains fvarId then
+      let some cInfo := (← read).unboxKnownCtor[fvarId]? | unreachable!
+      withEmitAssignment do
+        emit fvarId; emit ".u["; emit (i - cInfo.size); emit "]"
+    else
+      withEmitAssignment do
+        emitCApp2 "lean_ctor_get_usize" fvarId i
 
   emitSproj (n : Nat) (offset : Nat) (fvarId : FVarId) : EmitM Unit := do
-    withEmitAssignment do
-      emitCApp2 decl.type.sprojOpName fvarId (offsetExpression n offset)
+    if (← read).unboxCallVars.contains fvarId then
+      emit "memcpy(&"; emit decl.binderName; emit ", "; emit fvarId; emit ".s.b + "; emit offset
+      emit ", sizeof("; emit decl.binderName; emitLn "));"
+    else
+      withEmitAssignment do
+        emitCApp2 decl.type.sprojOpName fvarId (offsetExpression n offset)
 
   emitLeanFunReference (ty : Expr) (f : Name) : EmitM Unit := do
     let env ← getEnv
@@ -677,7 +750,10 @@ where
       | some (.inline _ pat) =>
         emit (expandExternPattern pat (← toStringArgs args))
       | some .opaque | none =>
-        emitLeanFunReference decl.type fn
+        if (← read).unboxCallVars.contains decl.fvarId then
+          emit (← toCName fn); emit "___unbox"
+        else
+          emitLeanFunReference decl.type fn
         if args.size > 0 then
           let (_, args) :=
             ps.zip args
@@ -823,6 +899,55 @@ where
     | .erased => false
 
 
+partial def analyzeUnboxTransfer (res : FVarId) (cInfo : CtorInfo) (code : Code .impure) :
+    Std.HashSet FVarId × Std.HashSet Nat :=
+  go code {} {} {} {} {}
+where
+  go (code : Code .impure)
+      (projVar : Std.HashMap FVarId Nat)
+      (seenField : Std.HashSet Nat)
+      (badField : Std.HashSet Nat)
+      (incReduce : Std.HashSet FVarId)
+      (transferred : Std.HashSet Nat) : Std.HashSet FVarId × Std.HashSet Nat :=
+    match code with
+    | .let decl k =>
+      match decl.value with
+      | .oproj i x =>
+        if x == res then
+          if i < cInfo.size && !seenField.contains i then
+            go k (projVar.insert decl.fvarId i) (seenField.insert i) badField incReduce transferred
+          else
+            go k projVar seenField (badField.insert i) incReduce transferred
+        else ({}, {})
+      | .uproj _ x | .sproj _ _ x =>
+        if x == res then go k projVar seenField badField incReduce transferred
+        else ({}, {})
+      | _ => ({}, {})
+    | .inc x n _ persistent k =>
+      if persistent then
+        go k projVar seenField badField incReduce transferred
+      else if let some i := projVar[x]? then
+        if !badField.contains i && !transferred.contains i && n >= 1 then
+          go k projVar seenField badField (incReduce.insert x) (transferred.insert i)
+        else
+          go k projVar seenField badField incReduce transferred
+      else if x == res then
+        ({}, {})
+      else
+        go k projVar seenField badField incReduce transferred
+    | .dec x n _ persistent _ k =>
+      if x == res then
+        if !persistent && n == 1 then (incReduce, transferred) else ({}, {})
+      else if projVar.contains x then
+        ({}, {})
+      else
+        go k projVar seenField badField incReduce transferred
+    | .del x k =>
+      if x == res then (incReduce, transferred)
+      else if projVar.contains x then ({}, {})
+      else go k projVar seenField badField incReduce transferred
+    | _ => ({}, {})
+
 mutual
 
 partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
@@ -833,15 +958,41 @@ partial def emitBasicBlock (code : Code .impure) : EmitM Unit := do
       emitTailCall decl
     else
       emitLetDecl decl
+      if let some fnInfo := (← read).unboxCallVars[decl.fvarId]? then
+        if fnInfo.ctors.size == 1 then
+          let cInfo := fnInfo.ctors[0]!
+          let (incRed, skipDec) := analyzeUnboxTransfer decl.fvarId cInfo k
+          withReader (fun c => {
+            c with
+            unboxKnownCtor := c.unboxKnownCtor.insert decl.fvarId cInfo
+            unboxIncReduce := incRed.fold (init := c.unboxIncReduce) fun acc x => acc.insert x
+            unboxDecSkip   := c.unboxDecSkip.insert decl.fvarId skipDec
+          }) (emitBasicBlock k)
+          return ()
       emitBasicBlock k
   | .inc fvarId n check persistent k =>
-    unless persistent do emitInc fvarId n check
+    unless persistent do
+      if (← read).unboxIncReduce.contains fvarId then
+        if n > 1 then
+          emitInc fvarId (n - 1) check
+        withReader (fun ctx => { ctx with unboxIncReduce := ctx.unboxIncReduce.erase fvarId }) do
+          emitBasicBlock k
+        return ()
+      else
+        emitInc fvarId n check
     emitBasicBlock k
   | .dec fvarId n check persistent objs? k =>
-    unless persistent do emitDec fvarId n check objs?
+    unless persistent do
+      if let some fnInfo := (← read).unboxCallVars[fvarId]? then
+        emitUnboxDec fvarId fnInfo
+      else
+        emitDec fvarId n check objs?
     emitBasicBlock k
   | .del fvarId k =>
-    emitDel fvarId
+    if let some fnInfo := (← read).unboxCallVars[fvarId]? then
+      emitUnboxDec fvarId fnInfo
+    else
+      emitDel fvarId
     emitBasicBlock k
   | .setTag fvarId cidx k =>
     emitSetTag fvarId cidx
@@ -892,24 +1043,51 @@ where
     emitCApp3 "lean_ctor_set" fvarId i y
     emitLn ";"
 
+  emitUnboxDec (fvarId : FVarId) (fnInfo : UnboxFnInfo) : EmitM Unit := do
+    let ctx ← read
+    let skip := ctx.unboxDecSkip[fvarId]?.getD {}
+    if let some cInfo := ctx.unboxKnownCtor[fvarId]? then
+      for i in 0...cInfo.size do
+        unless skip.contains i do
+          emit "lean_dec("; emit fvarId; emit ".o["; emit i; emitLn "]);"
+    else if fnInfo.layout.hasTag then
+      emit "switch ("; emit fvarId; emitLn ".tag)"
+      withEmitBlock do
+        for cInfo in fnInfo.ctors do
+          emit "case "; emit cInfo.cidx; emitLn ":"
+          for i in 0...cInfo.size do
+            emit "lean_dec("; emit fvarId; emit ".o["; emit i; emitLn "]);"
+          emitLn "break;"
+    else if let some cInfo := fnInfo.ctors[0]? then
+      for i in 0...cInfo.size do
+        unless skip.contains i do
+          emit "lean_dec("; emit fvarId; emit ".o["; emit i; emitLn "]);"
+
   emitUset (fvarId : FVarId) (i : Nat) (y : FVarId) : EmitM Unit := do
-    emitCApp3 "lean_ctor_set_usize" fvarId i y
-    emitLn ";"
+    if let some cInfo := (← read).currUnboxRetCtors[fvarId]? then
+      emit fvarId; emit ".u["; emit (i - cInfo.size); emit "] = "; emit y; emitLn ";"
+    else
+      emitCApp3 "lean_ctor_set_usize" fvarId i y
+      emitLn ";"
 
   emitSset (fvarId : FVarId) (i : Nat) (offset : Nat) (y : FVarId) (ty : Expr) : EmitM Unit := do
-    emitCApp3 ty.ssetOpName fvarId (offsetExpression i offset) y
-    emitLn ";"
+    if (← read).currUnboxRetCtors.contains fvarId then
+      emit "memcpy("; emit fvarId; emit ".s.b + "; emit offset; emit ", &"; emit y
+      emit ", sizeof("; emit y; emitLn "));"
+    else
+      emitCApp3 ty.ssetOpName fvarId (offsetExpression i offset) y
+      emitLn ";"
 
-  isIf (cs : Cases .impure) : EmitM (Option (Nat × Code .impure × Code .impure)) := do
+  isIf (cs : Cases .impure) : EmitM (Option (CtorInfo × Code .impure × Code .impure)) := do
     if h : cs.alts.size = 2 then
       match cs.alts[0] with
-      | .ctorAlt info k => return some (info.cidx, k, cs.alts[1].getCode)
+      | .ctorAlt info k => return some (info, k, cs.alts[1].getCode)
       | _ => return none
     else
       return none
 
   isOneObjectCases (cs : Cases .impure) : EmitM (Option (Alt .impure × Array (Alt .impure))) := do
-    if isRuntimeBuiltinType cs.typeName || cs.alts.size < 2 then
+    if isRuntimeBuiltinType cs.typeName || cs.alts.size < 2 || (← read).unboxCallVars.contains cs.discr then
       return none
     let mut objectAlt? := none
     let mut scalarAlts := #[]
@@ -930,15 +1108,42 @@ where
     | none => return none
 
   emitTag (fvarId : FVarId) : EmitM Unit := do
-    let type ← getType fvarId
-    if type == ImpureType.object then
-      emitCApp1 "lean_ptr_tag" fvarId
-    else if type.isObj then do
-      emitCApp1 "lean_obj_tag" fvarId
+    if let some fnInfo := (← read).unboxCallVars[fvarId]? then
+      if fnInfo.layout.hasTag then
+        emit fvarId; emit ".tag"
+      else if let some cInfo := fnInfo.ctors[0]? then
+        emit cInfo.cidx
+      else
+        emit "0"
     else
-      emit fvarId
+      let type ← getType fvarId
+      if type == ImpureType.object then
+        emitCApp1 "lean_ptr_tag" fvarId
+      else if type.isObj then do
+        emitCApp1 "lean_obj_tag" fvarId
+      else
+        emit fvarId
+
+  withCaseCtor (discr : FVarId) (cInfo? : Option CtorInfo) (body : Code .impure) (k : EmitM Unit) :
+      EmitM Unit := do
+    let ctx ← read
+    if let some _ := ctx.unboxCallVars[discr]? then
+      match cInfo? with
+      | some cInfo =>
+        let (incRed, skipDec) := analyzeUnboxTransfer discr cInfo body
+        withReader (fun c => {
+          c with
+          unboxKnownCtor := c.unboxKnownCtor.insert discr cInfo
+          unboxIncReduce := incRed.fold (init := c.unboxIncReduce) fun acc x => acc.insert x
+          unboxDecSkip   := c.unboxDecSkip.insert discr skipDec
+        }) k
+      | none =>
+        withReader (fun c => { c with unboxDecSkip := c.unboxDecSkip.erase discr }) k
+    else
+      k
 
   emitCases (cs : Cases .impure) : EmitM Unit := do
+    let ctx ← read
     let emitSwitchCases (alts : Array (Alt .impure)) : EmitM Unit := do
       withEmitBlock do
         let alts := ensureHasDefault alts
@@ -947,10 +1152,10 @@ where
           match alt with
           | .ctorAlt info k =>
             emit "case "; emit info.cidx; emitLn ":"
-            emitCode k
+            withCaseCtor cs.discr (some info) k (emitCode k)
           | .default k =>
             emitLn "default: ";
-            emitCode k
+            withCaseCtor cs.discr none k (emitCode k)
 
     if let some (objAlt, scalarAlts) ← isOneObjectCases cs then
       emit "if (!"; emitCApp1 "lean_is_scalar" cs.discr; emitLn ")";
@@ -961,11 +1166,21 @@ where
       else
         emit "switch("; emitCApp1 "lean_unbox" cs.discr; emitLn ")"
         emitSwitchCases scalarAlts
-    else if let some (tag, t, e) ← isIf cs then
-      emit "if ("; emitTag cs.discr; emit " == "; emit tag; emitLn ")";
-      emitCode t
+    else if let some (cInfo, t, e) ← isIf cs then
+      let elseCtor? : Option CtorInfo :=
+        match cs.alts[1]! with
+        | .ctorAlt info2 _ => some info2
+        | .default _ =>
+          match ctx.unboxCallVars[cs.discr]? with
+          | some fnInfo =>
+            if fnInfo.ctors.size == 2 then
+              fnInfo.ctors.find? (·.cidx != cInfo.cidx)
+            else none
+          | none => none
+      emit "if ("; emitTag cs.discr; emit " == "; emit cInfo.cidx; emitLn ")";
+      withCaseCtor cs.discr (some cInfo) t (emitCode t)
       emitLn "else"
-      emitCode e
+      withCaseCtor cs.discr elseCtor? e (emitCode e)
     else
       emit "switch("; emitTag cs.discr; emitLn ")"
       emitSwitchCases cs.alts
@@ -1250,6 +1465,301 @@ def findTailLoopUniqParams (decl : Decl .impure) (code : Code .impure) :
         cands := cands.push (i, p.fvarId)
   return cands
 
+/-! ### Unboxed Multi-Value Struct Return Analysis & Codegen (`___unbox`) -/
+
+def letValueMentionsFVar (v : LetValue .impure) (target : FVarId) : Bool :=
+  let argHas (a : Arg .impure) : Bool :=
+    match a with | .fvar x => x == target | .erased => false
+  match v with
+  | .ctor _ args | .fap _ args | .pap _ args => args.any argHas
+  | .reuse r _ _ args => r == target || args.any argHas
+  | .fvar f args => f == target || args.any argHas
+  | .reset _ x | .oproj _ x | .uproj _ x | .sproj _ _ x | .box _ x | .unbox x | .isShared x =>
+    x == target
+  | .lit _ | .erased => false
+
+partial def codeMentionsFVar (code : Code .impure) (target : FVarId) : Bool :=
+  match code with
+  | .let d k => letValueMentionsFVar d.value target || codeMentionsFVar k target
+  | .jp d k => codeMentionsFVar d.value target || codeMentionsFVar k target
+  | .inc x .. => x == target || codeMentionsFVar (match code with | .inc _ _ _ _ k => k | _ => unreachable!) target
+  | .dec x .. => x == target || codeMentionsFVar (match code with | .dec _ _ _ _ _ k => k | _ => unreachable!) target
+  | .del x k | .setTag x _ k => x == target || codeMentionsFVar k target
+  | .oset x _ y k =>
+    x == target || (match y with | .fvar z => z == target | .erased => false) || codeMentionsFVar k target
+  | .uset x _ y k | .sset x _ _ y _ k =>
+    x == target || y == target || codeMentionsFVar k target
+  | .cases cs =>
+    cs.discr == target || cs.alts.any (fun alt => codeMentionsFVar alt.getCode target)
+  | .return x => x == target
+  | .jmp _ args => args.any (fun a => match a with | .fvar z => z == target | .erased => false)
+  | .unreach _ => false
+
+structure UnboxCalleeScan where
+  ctorDefs  : Std.HashMap FVarId CtorInfo := {}
+  badVars   : Std.HashSet FVarId := {}
+  retVars   : Array FVarId := #[]
+
+partial def analyzeUnboxCallee (decl : Decl .impure) (code : Code .impure) :
+    Option (UnboxFnInfo × Std.HashMap FVarId CtorInfo) := Id.run do
+  let (_, scan) := go code |>.run {}
+  if scan.retVars.isEmpty then
+    return none
+  let mut ctorMap : Std.HashMap Nat CtorInfo := {}
+  let mut retCtors : Std.HashMap FVarId CtorInfo := {}
+  for r in scan.retVars do
+    if scan.badVars.contains r then
+      return none
+    let some info := scan.ctorDefs[r]? | return none
+    if info.cidx >= 256 || info.size > 16 || info.usize > 4 || info.ssize > 32 then
+      return none
+    if let some prev := ctorMap[info.cidx]? then
+      if prev.size != info.size || prev.usize != info.usize || prev.ssize != info.ssize then
+        return none
+    else
+      ctorMap := ctorMap.insert info.cidx info
+    retCtors := retCtors.insert r info
+  let ctors := (ctorMap.toArray.map (·.2)).qsort (·.cidx < ·.cidx)
+  if ctors.isEmpty || ctors.size > 8 then
+    return none
+  let maxObjs := ctors.foldl (fun m c => max m c.size) 0
+  let maxUSize := ctors.foldl (fun m c => max m c.usize) 0
+  let maxSSize := ctors.foldl (fun m c => max m c.ssize) 0
+  if maxObjs == 0 && maxUSize == 0 && maxSSize == 0 then
+    return none
+  let layout : UnboxLayout := {
+    hasTag := ctors.size > 1
+    maxObjs, maxUSize, maxSSize
+  }
+  return some ({ layout, ctors }, retCtors)
+where
+  markBadArg (a : Arg .impure) : StateM UnboxCalleeScan Unit :=
+    match a with
+    | .fvar x => modify fun s => { s with badVars := s.badVars.insert x }
+    | .erased => pure ()
+  markBadVal (v : LetValue .impure) : StateM UnboxCalleeScan Unit :=
+    match v with
+    | .ctor _ args | .fap _ args | .pap _ args => args.forM markBadArg
+    | .reuse r _ _ args => do
+      modify fun s => { s with badVars := s.badVars.insert r }
+      args.forM markBadArg
+    | .fvar f args => do
+      modify fun s => { s with badVars := s.badVars.insert f }
+      args.forM markBadArg
+    | .reset _ x | .oproj _ x | .uproj _ x | .sproj _ _ x | .box _ x | .unbox x | .isShared x =>
+      modify fun s => { s with badVars := s.badVars.insert x }
+    | .lit _ | .erased => pure ()
+  go (code : Code .impure) : StateM UnboxCalleeScan Unit := do
+    match code with
+    | .let d k =>
+      if let (.fap fn _, .return r) := (d.value, k) then
+        if d.fvarId == r && fn == decl.name then
+          markBadVal d.value
+          return ()
+      match d.value with
+      | .ctor info args =>
+        modify fun s => { s with ctorDefs := s.ctorDefs.insert d.fvarId info }
+        args.forM markBadArg
+      | v => markBadVal v
+      go k
+    | .jp d k =>
+      go d.value
+      go k
+    | .inc x _ _ _ k | .dec x _ _ _ _ k | .del x k | .setTag x _ k =>
+      modify fun s => { s with badVars := s.badVars.insert x }
+      go k
+    | .oset x _ y k =>
+      modify fun s => { s with badVars := s.badVars.insert x }
+      markBadArg y
+      go k
+    | .uset _ _ y k | .sset _ _ _ y _ k =>
+      -- `.uset r` / `.sset r` on the return ctor var itself is allowed! Only mark `y` bad.
+      modify fun s => { s with badVars := s.badVars.insert y }
+      go k
+    | .cases cs =>
+      modify fun s => { s with badVars := s.badVars.insert cs.discr }
+      for alt in cs.alts do go alt.getCode
+    | .jmp _ args =>
+      args.forM markBadArg
+    | .return x =>
+      modify fun s => { s with retVars := s.retVars.push x }
+    | .unreach _ => pure ()
+
+partial def isNonEscapingUnboxVar (res : FVarId) (fnInfo : UnboxFnInfo)
+    (knownCtor : Option CtorInfo) (code : Code .impure) : Bool :=
+  match code with
+  | .let d k =>
+    let okHere :=
+      match d.value with
+      | .oproj i x =>
+        if x == res then
+          match knownCtor with | some c => i < c.size | none => false
+        else true
+      | .uproj i x =>
+        if x == res then
+          match knownCtor with | some c => c.size <= i && i < c.size + c.usize | none => false
+        else true
+      | .sproj _ off x =>
+        if x == res then
+          match knownCtor with | some c => off < c.ssize | none => false
+        else true
+      | v => !letValueMentionsFVar v res
+    okHere && isNonEscapingUnboxVar res fnInfo knownCtor k
+  | .jp d k =>
+    !codeMentionsFVar d.value res && isNonEscapingUnboxVar res fnInfo knownCtor k
+  | .inc x _ _ _ k =>
+    x != res && isNonEscapingUnboxVar res fnInfo knownCtor k
+  | .dec x n _ persistent _ k =>
+    (if x == res then !persistent && n == 1 else true) && isNonEscapingUnboxVar res fnInfo knownCtor k
+  | .del _ k =>
+    isNonEscapingUnboxVar res fnInfo knownCtor k
+  | .setTag x _ k =>
+    x != res && isNonEscapingUnboxVar res fnInfo knownCtor k
+  | .oset x _ y k =>
+    x != res && (match y with | .fvar z => z != res | .erased => true) &&
+    isNonEscapingUnboxVar res fnInfo knownCtor k
+  | .uset x _ y k | .sset x _ _ y _ k =>
+    x != res && y != res && isNonEscapingUnboxVar res fnInfo knownCtor k
+  | .cases cs =>
+    if cs.discr == res then
+      if cs.alts.size == 2 then
+        match cs.alts[0]!, cs.alts[1]! with
+        | .ctorAlt c0 k0, .ctorAlt c1 k1 =>
+          let ok0 := fnInfo.ctors.any (fun c => c.cidx == c0.cidx && c.size == c0.size && c.usize == c0.usize && c.ssize == c0.ssize)
+          let ok1 := fnInfo.ctors.any (fun c => c.cidx == c1.cidx && c.size == c1.size && c.usize == c1.usize && c.ssize == c1.ssize)
+          ok0 && ok1 && isNonEscapingUnboxVar res fnInfo (some c0) k0 && isNonEscapingUnboxVar res fnInfo (some c1) k1
+        | .ctorAlt c0 k0, .default k1 =>
+          let ok0 := fnInfo.ctors.any (fun c => c.cidx == c0.cidx && c.size == c0.size && c.usize == c0.usize && c.ssize == c0.ssize)
+          let c1? := if fnInfo.ctors.size == 2 then fnInfo.ctors.find? (·.cidx != c0.cidx) else none
+          ok0 && isNonEscapingUnboxVar res fnInfo (some c0) k0 && isNonEscapingUnboxVar res fnInfo c1? k1
+        | _, _ => false
+      else
+        cs.alts.all fun alt =>
+          match alt with
+          | .ctorAlt ci ki =>
+            let ok := fnInfo.ctors.any (fun c => c.cidx == ci.cidx && c.size == ci.size && c.usize == ci.usize && c.ssize == ci.ssize)
+            ok && isNonEscapingUnboxVar res fnInfo (some ci) ki
+          | .default ki =>
+            isNonEscapingUnboxVar res fnInfo none ki
+    else
+      cs.alts.all fun alt => isNonEscapingUnboxVar res fnInfo knownCtor alt.getCode
+  | .return x => x != res
+  | .jmp _ args => args.all (fun a => match a with | .fvar z => z != res | .erased => true)
+  | .unreach _ => true
+
+partial def collectCallerUnboxSites (currFn : Name) (unboxFns : NameMap UnboxFnInfo)
+    (code : Code .impure) : Std.HashMap FVarId UnboxFnInfo :=
+  go code {}
+where
+  go (code : Code .impure) (acc : Std.HashMap FVarId UnboxFnInfo) : Std.HashMap FVarId UnboxFnInfo :=
+    match code with
+    | .let d k =>
+      let isTail :=
+        match d.value, k with
+        | .fap fn _, .return r => d.fvarId == r && fn == currFn
+        | _, _ => false
+      let acc :=
+        if isTail then acc
+        else
+          match d.value with
+          | .fap fn _ =>
+            match unboxFns.find? fn with
+            | some fnInfo =>
+              let initCtor := if fnInfo.ctors.size == 1 then fnInfo.ctors[0]? else none
+              if isNonEscapingUnboxVar d.fvarId fnInfo initCtor k then
+                acc.insert d.fvarId fnInfo
+              else acc
+            | none => acc
+          | _ => acc
+      go k acc
+    | .jp d k => go k (go d.value acc)
+    | .cases cs => cs.alts.foldl (init := acc) fun a alt => go alt.getCode a
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. | .setTag (k := k) ..
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. => go k acc
+    | .return _ | .jmp _ _ | .unreach _ => acc
+
+partial def collectCalledFn (code : Code .impure) (target : FVarId) (acc : NameSet) : NameSet :=
+  match code with
+  | .let d k =>
+    if d.fvarId == target then
+      match d.value with
+      | .fap fn _ => acc.insert fn
+      | _ => acc
+    else collectCalledFn k target acc
+  | .jp d k => collectCalledFn k target (collectCalledFn d.value target acc)
+  | .cases cs => cs.alts.foldl (init := acc) fun a alt => collectCalledFn alt.getCode target a
+  | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. | .setTag (k := k) ..
+  | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. => collectCalledFn k target acc
+  | .return _ | .jmp _ _ | .unreach _ => acc
+
+def collectModuleUnboxFns : EmitM (NameMap UnboxFnInfo) := do
+  let env ← getEnv
+  let decls ← getLocalDecls
+  let mut cands : NameMap UnboxFnInfo := {}
+  for decl in decls do
+    if decl.params.isEmpty || isBoxedName decl.name || decl.name == `main ||
+       hasInitAttr env decl.name || isSimpleGroundDecl env decl.name ||
+       (getExportNameFor? env decl.name).isSome || (getExternNameFor env `c decl.name).isSome then
+      continue
+    if let .code code := decl.value then
+      if let some (fnInfo, _) := analyzeUnboxCallee decl code then
+        cands := cands.insert decl.name fnInfo
+  if cands.isEmpty then
+    return {}
+  -- Keep only functions that have at least one non-escaping intra-module caller!
+  let mut used : NameSet := {}
+  for decl in decls do
+    if let .code code := decl.value then
+      let sites := collectCallerUnboxSites decl.name cands code
+      for (fv, _) in sites do
+        used := collectCalledFn code fv used
+  let mut result : NameMap UnboxFnInfo := {}
+  for (fn, info) in cands do
+    if used.contains fn then
+      result := result.insert fn info
+  return result
+
+def emitUnboxTypedefsAndForwardDecls : EmitM Unit := do
+  let unboxFns := (← read).unboxFns
+  if unboxFns.isEmpty then return ()
+  emitLn "#include <string.h>"
+  let mut seenLayouts : Std.HashSet UnboxLayout := {}
+  for (_, info) in unboxFns do
+    unless seenLayouts.contains info.layout do
+      seenLayouts := seenLayouts.insert info.layout
+      let l := info.layout
+      emitLn "typedef struct {"
+      if l.hasTag then emitLn "  uint8_t tag;"
+      if l.maxObjs > 0 then emitLn s!"  lean_object* o[{l.maxObjs}];"
+      if l.maxUSize > 0 then emitLn s!"  size_t u[{l.maxUSize}];"
+      if l.maxSSize > 0 then
+        emitLn s!"  union \{ uint64_t _align; uint8_t b[{l.maxSSize}]; } s;"
+      emitLn s!"} {l.cTypeName};"
+  for decl in (← getLocalDecls) do
+    if let some info := unboxFns.find? decl.name then
+      let baseName ← toCName decl.name
+      let nonVoidPs := paramsWithoutVoid decl.params
+      emit "static "; emit info.layout.cTypeName; emit " "; emit baseName; emit "___unbox("
+      nonVoidPs.size.forM fun i _ => do
+        if i > 0 then emit ", "
+        emit nonVoidPs[i].type.toCType
+      emitLn ");"
+
+def emitBoxOneCtor (cInfo : CtorInfo) : EmitM Unit := do
+  if cInfo.size == 0 && cInfo.usize == 0 && cInfo.ssize == 0 then
+    emit "return lean_box("; emit cInfo.cidx; emitLn ");"
+  else
+    emit "lean_object* _o = lean_alloc_ctor("; emit cInfo.cidx; emit ", "; emit cInfo.size; emit ", "
+    emit (ctorScalarSizeExpression cInfo.usize cInfo.ssize); emitLn ");"
+    for i in 0...cInfo.size do
+      emit "lean_ctor_set(_o, "; emit i; emit ", _ur.o["; emit i; emitLn "]);"
+    for j in 0...cInfo.usize do
+      emit "lean_ctor_set_usize(_o, "; emit (cInfo.size + j); emit ", _ur.u["; emit j; emitLn "]);"
+    if cInfo.ssize > 0 then
+      emit "memcpy(((uint8_t*)lean_ctor_obj_cptr(_o)) + "; emit (offsetExpression (cInfo.size + cInfo.usize) 0)
+      emit ", _ur.s.b, "; emit cInfo.ssize; emitLn ");"
+    emitLn "return _o;"
+
 def emitDecl (decl : Decl .impure) : EmitM Unit := do
   let env ← getEnv
   if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name then
@@ -1259,7 +1769,109 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
   | .code code =>
     let baseName ← toCName decl.name
     let ps := decl.params
+    let unboxFns := (← read).unboxFns
+    let callSites := collectCallerUnboxSites decl.name unboxFns code
+    let baseVarTypes := callSites.fold (init := {}) fun acc fv info =>
+      acc.insert fv info.layout.cTypeName
     let uniqParams ← findTailLoopUniqParams decl code
+    let baseUniqAnalysis ← analyzeUniq decl.name code {}
+
+    if let some fnInfo := unboxFns.find? decl.name then
+      if let some (_, retCtors) := analyzeUnboxCallee decl code then
+        let varTypes := retCtors.fold (init := baseVarTypes) fun acc fv _ =>
+          acc.insert fv fnInfo.layout.cTypeName
+        let nonVoidPs := paramsWithoutVoid ps
+        let unboxName := baseName ++ "___unbox"
+        let unboxUniqName := unboxName ++ "___uniq"
+        let hasUniqSpec ← do
+          if uniqParams.isEmpty then
+            pure false
+          else
+            let entrySet := uniqParams.foldl (init := {}) fun acc (_, fv) => acc.insert fv
+            let uniqAnalysis ← analyzeUniq decl.name code entrySet
+            if uniqAnalysis.rewrites.size > baseUniqAnalysis.rewrites.size then
+              -- 1a. Emit `static <structName> <baseName>___unbox___uniq(...)` (BOTH unboxed return AND hoisted exclusivity!)
+              emit "static "; emit fnInfo.layout.cTypeName; emit " "; emit unboxUniqName; emit "("
+              nonVoidPs.size.forM fun i _ => do
+                if i > 0 then emit ", "
+                let p := nonVoidPs[i]
+                emit p.type.toCType; emit " "; emit p.binderName
+              emit ")"
+              withEmitBlock do
+                emitLn "_start:"
+                withReader (fun ctx => {
+                  ctx with
+                  currFn := decl.name
+                  currParams := ps
+                  uniqRewrites := uniqAnalysis.rewrites
+                  currUniqParams := uniqParams
+                  tailCallUniq := uniqAnalysis.tailCallUniq
+                  currFallbackCName := some unboxName
+                  currUnboxRetLayout? := some fnInfo.layout
+                  currUnboxRetCtors := retCtors
+                  unboxCallVars := callSites
+                  unboxVarCType := varTypes
+                }) do
+                  emitCode code
+              pure true
+            else
+              pure false
+        -- 1b. Emit `static <structName> <baseName>___unbox(...)`
+        emit "static "; emit fnInfo.layout.cTypeName; emit " "; emit unboxName; emit "("
+        nonVoidPs.size.forM fun i _ => do
+          if i > 0 then emit ", "
+          let p := nonVoidPs[i]
+          emit p.type.toCType; emit " "; emit p.binderName
+        emit ")"
+        withEmitBlock do
+          if hasUniqSpec then
+            emit "if (LEAN_LIKELY("
+            for h : i in 0...uniqParams.size do
+              if i > 0 then emit " && "
+              emitCApp1 "lean_is_exclusive" uniqParams[i].2
+            emitLn ")) {"
+            emit "return "; emit unboxUniqName; emit "("
+            for h : i in 0...nonVoidPs.size do
+              if i > 0 then emit ", "
+              emit nonVoidPs[i].binderName
+            emitLn ");"
+            emitLn "}"
+          emitLn "_start:"
+          withReader (fun ctx => {
+            ctx with
+            currFn := decl.name
+            currParams := ps
+            uniqRewrites := baseUniqAnalysis.rewrites
+            currUnboxRetLayout? := some fnInfo.layout
+            currUnboxRetCtors := retCtors
+            unboxCallVars := callSites
+            unboxVarCType := varTypes
+          }) do
+            emitCode code
+        -- 2. Emit thin exported boxing wrapper `LEAN_EXPORT lean_object* <baseName>(...)`
+        emit "LEAN_EXPORT "; emit decl.type.toCType; emit " "; emit baseName; emit "("
+        nonVoidPs.size.forM fun i _ => do
+          if i > 0 then emit ", "
+          let p := nonVoidPs[i]
+          emit p.type.toCType; emit " "; emit p.binderName
+        emit ")"
+        withEmitBlock do
+          emit fnInfo.layout.cTypeName; emit " _ur = "; emit unboxName; emit "("
+          nonVoidPs.size.forM fun i _ => do
+            if i > 0 then emit ", "
+            emit nonVoidPs[i].binderName
+          emitLn ");"
+          if fnInfo.layout.hasTag then
+            emitLn "switch (_ur.tag)"
+            withEmitBlock do
+              for cInfo in fnInfo.ctors do
+                emit "case "; emit cInfo.cidx; emitLn ":"
+                withEmitBlock do emitBoxOneCtor cInfo
+              emitLn "default: lean_internal_panic_unreachable();"
+          else
+            emitBoxOneCtor fnInfo.ctors[0]!
+        return ()
+
     let uniqCName := baseName ++ "___uniq"
     let hasUniqSpec ← do
       if uniqParams.isEmpty then
@@ -1267,9 +1879,7 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
       else
         let entrySet := uniqParams.foldl (init := {}) fun acc (_, fv) => acc.insert fv
         let uniqAnalysis ← analyzeUniq decl.name code entrySet
-        let baseAnalysis ← analyzeUniq decl.name code {}
-        if uniqAnalysis.rewrites.size > baseAnalysis.rewrites.size then
-          -- Emit specialized `static <ret> <baseName>___uniq(...)` before the exported function.
+        if uniqAnalysis.rewrites.size > baseUniqAnalysis.rewrites.size then
           emit "static "; emit decl.type.toCType; emit " "; emit uniqCName; emit "("
           let nonVoidPs := paramsWithoutVoid ps
           nonVoidPs.size.forM fun i _ => do
@@ -1287,13 +1897,13 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
               currUniqParams := uniqParams
               tailCallUniq := uniqAnalysis.tailCallUniq
               currFallbackCName := some baseName
+              unboxCallVars := callSites
+              unboxVarCType := baseVarTypes
             }) do
               emitCode code
           pure true
         else
           pure false
-
-    let baseAnalysis ← analyzeUniq decl.name code {}
     if ps.isEmpty then
       emit "static "
     else
@@ -1338,7 +1948,14 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
         emitLn "}"
       -- goto marker for tail recursion
       emitLn "_start:"
-      withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps, uniqRewrites := baseAnalysis.rewrites }) do
+      withReader (fun ctx => {
+        ctx with
+        currFn := decl.name
+        currParams := ps
+        uniqRewrites := baseUniqAnalysis.rewrites
+        unboxCallVars := callSites
+        unboxVarCType := baseVarTypes
+      }) do
         emitCode code
 
 def emitFns : EmitM Unit := do
@@ -1544,8 +2161,11 @@ def emitFileFooter : EmitM Unit :=
 
 def main : EmitM Unit := do
   emitFileHeader
-  emitFnDecls
-  emitFns
+  let unboxFns ← collectModuleUnboxFns
+  withReader (fun ctx => { ctx with unboxFns }) do
+    emitUnboxTypedefsAndForwardDecls
+    emitFnDecls
+    emitFns
   if (← getEnv).header.isModule then
     emitInitFn (phases := .runtime)
     emitInitFn (phases := .comptime)
