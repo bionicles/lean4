@@ -2518,6 +2518,34 @@ extern "C" LEAN_EXPORT obj_res lean_copy_expand_array_nonlinear(obj_arg a, bool 
     return lean_copy_expand_array(a, expand);
 }
 
+extern "C" LEAN_EXPORT obj_res lean_array_shrink_core(obj_arg a, size_t new_sz) {
+    size_t old_sz = lean_array_size(a);
+    lean_assert(new_sz < old_sz);
+    if (LEAN_LIKELY(lean_is_exclusive(a))) {
+        object ** data = lean_array_cptr(a);
+        for (size_t i = new_sz; i < old_sz; ++i) {
+            lean_dec(data[i]);
+        }
+        lean_to_array(a)->m_size = new_sz;
+        return a;
+    }
+    if (lean_array_is_marked_linear(a) && should_abort_on_nonlinearity()) {
+        lean_panic_print_backtrace(true);
+        lean_internal_panic("array marked by `Array.markLinear` was used non-linearly");
+    }
+    object * r     = lean_alloc_array(new_sz, new_sz);
+    if (lean_array_is_marked_linear(a)) lean_array_mark_linear_core(r);
+    object ** it   = lean_array_cptr(a);
+    object ** end  = it + new_sz;
+    object ** dest = lean_array_cptr(r);
+    for (; it != end; ++it, ++dest) {
+        *dest = *it;
+        lean_inc(*it);
+    }
+    lean_dec(a);
+    return r;
+}
+
 extern "C" LEAN_EXPORT object * lean_array_push(obj_arg a, obj_arg v) {
     object * r;
     if (lean_is_exclusive(a)) {

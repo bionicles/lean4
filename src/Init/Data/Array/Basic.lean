@@ -473,7 +473,8 @@ Examples:
 * `#[0, 1, 2, 3, 4].shrink 0 = #[]`
 * `#[0, 1, 2, 3, 4].shrink 10 = #[0, 1, 2, 3, 4]`
 -/
-def shrink (xs : Array α) (n : Nat) : Array α :=
+@[extern "lean_array_shrink"]
+def shrink (xs : Array α) (n : @& Nat) : Array α :=
   let rec loop
     | 0,   xs => xs
     | n+1, xs => loop n xs.pop

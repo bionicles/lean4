@@ -1,0 +1,8 @@
+nat shrink 2: #[1, 2], in place: true
+nat shrink 9: #[1, 2, 3, 4, 5], in place: true
+nat shrink 5: #[1, 2, 3, 4, 5], in place: true
+nat shrink 0: #[], in place: true
+nat shrink 18446744073709551621: #[1, 2, 3, 4, 5], in place: true
+nat shrink shared: #[1, 2, 3] #[1, 2, 3, 4, 5], copied: true
+str shrink 2: #[elem_0, elem_1], in place: true
+str shrink shared: #[elem_0, elem_1, elem_2] #[elem_0, elem_1, elem_2, elem_3, elem_4, elem_5], copied: true
