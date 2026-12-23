@@ -1195,8 +1195,20 @@ static inline lean_object * lean_array_uset(lean_obj_arg a, size_t i, lean_obj_a
     return r;
 }
 
+static inline lean_object * lean_array_uset_uniq(lean_obj_arg a, size_t i, lean_obj_arg v) {
+    assert(lean_is_exclusive(a));
+    lean_object ** it = lean_array_cptr(a) + i;
+    lean_dec(*it);
+    *it = v;
+    return a;
+}
+
 static inline lean_object * lean_array_fset(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
     return lean_array_uset(a, lean_unbox(i), v);
+}
+
+static inline lean_object * lean_array_fset_uniq(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
+    return lean_array_uset_uniq(a, lean_unbox(i), v);
 }
 
 LEAN_EXPORT lean_obj_res lean_array_set_panic(lean_obj_arg a, lean_obj_arg v);
@@ -1206,6 +1218,15 @@ static inline lean_object * lean_array_set(lean_obj_arg a, b_lean_obj_arg i, lea
         size_t idx = lean_unbox(i);
         if (idx < lean_array_size(a))
             return lean_array_uset(a, idx, v);
+    }
+    return lean_array_set_panic(a, v);
+}
+
+static inline lean_object * lean_array_set_uniq(lean_obj_arg a, b_lean_obj_arg i, lean_obj_arg v) {
+    if (lean_is_scalar(i)) {
+        size_t idx = lean_unbox(i);
+        if (idx < lean_array_size(a))
+            return lean_array_uset_uniq(a, idx, v);
     }
     return lean_array_set_panic(a, v);
 }
@@ -1222,6 +1243,17 @@ static inline lean_object * lean_array_pop(lean_obj_arg a) {
     return r;
 }
 
+static inline lean_object * lean_array_pop_uniq(lean_obj_arg a) {
+    assert(lean_is_exclusive(a));
+    size_t sz = lean_to_array(a)->m_size;
+    if (sz == 0) return a;
+    sz--;
+    lean_object ** last = lean_array_cptr(a) + sz;
+    lean_to_array(a)->m_size = sz;
+    lean_dec(*last);
+    return a;
+}
+
 static inline lean_object * lean_array_uswap(lean_obj_arg a, size_t i, size_t j) {
     lean_object * r   = lean_ensure_exclusive_array(a);
     lean_object ** it = lean_array_cptr(r);
@@ -1231,8 +1263,21 @@ static inline lean_object * lean_array_uswap(lean_obj_arg a, size_t i, size_t j)
     return r;
 }
 
+static inline lean_object * lean_array_uswap_uniq(lean_obj_arg a, size_t i, size_t j) {
+    assert(lean_is_exclusive(a));
+    lean_object ** it = lean_array_cptr(a);
+    lean_object * v1  = it[i];
+    it[i]        = it[j];
+    it[j]        = v1;
+    return a;
+}
+
 static inline lean_object * lean_array_fswap(lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
     return lean_array_uswap(a, lean_unbox(i), lean_unbox(j));
+}
+
+static inline lean_object * lean_array_fswap_uniq(lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
+    return lean_array_uswap_uniq(a, lean_unbox(i), lean_unbox(j));
 }
 
 static inline lean_object * lean_array_swap(lean_obj_arg a, b_lean_obj_arg i, b_lean_obj_arg j) {
@@ -1378,11 +1423,28 @@ static inline lean_obj_res lean_byte_array_shrink(lean_obj_arg a, b_lean_obj_arg
     return r;
 }
 
+static inline lean_obj_res lean_byte_array_shrink_uniq(lean_obj_arg a, b_lean_obj_arg n) {
+    assert(lean_is_exclusive(a));
+    if (!lean_is_scalar(n) || lean_unbox(n) >= lean_sarray_size(a)) return a;
+    lean_sarray_set_size(a, lean_unbox(n));
+    return a;
+}
+
 static inline lean_object * lean_byte_array_uset(lean_obj_arg a, size_t i, uint8_t v) {
     lean_obj_res r = lean_sarray_ensure_exclusive(a);
     uint8_t * it = lean_sarray_cptr(r) + i;
     *it = v;
     return r;
+}
+
+static inline lean_object * lean_byte_array_uset_uniq(lean_obj_arg a, size_t i, uint8_t v) {
+    assert(lean_is_exclusive(a));
+    lean_sarray_cptr(a)[i] = v;
+    return a;
+}
+
+static inline lean_object * lean_byte_array_fset_uniq(lean_obj_arg a, b_lean_obj_arg i, uint8_t v) {
+    return lean_byte_array_uset_uniq(a, lean_unbox(i), v);
 }
 
 LEAN_EXPORT lean_obj_res lean_byte_array_set_panic(lean_obj_arg a);
@@ -1692,8 +1754,18 @@ static inline lean_obj_res lean_float_array_uset(lean_obj_arg a, size_t i, doubl
     return r;
 }
 
+static inline lean_obj_res lean_float_array_uset_uniq(lean_obj_arg a, size_t i, double d) {
+    assert(lean_is_exclusive(a));
+    lean_float_array_cptr(a)[i] = d;
+    return a;
+}
+
 static inline lean_obj_res lean_float_array_fset(lean_obj_arg a, b_lean_obj_arg i, double d) {
     return lean_float_array_uset(a, lean_unbox(i), d);
+}
+
+static inline lean_obj_res lean_float_array_fset_uniq(lean_obj_arg a, b_lean_obj_arg i, double d) {
+    return lean_float_array_uset_uniq(a, lean_unbox(i), d);
 }
 
 LEAN_EXPORT lean_obj_res lean_float_array_set_panic(lean_obj_arg a);
@@ -1703,6 +1775,16 @@ static inline lean_obj_res lean_float_array_set(lean_obj_arg a, b_lean_obj_arg i
         size_t idx = lean_unbox(i);
         if (idx < lean_sarray_size(a)) {
             return lean_float_array_uset(a, idx, d);
+        }
+    }
+    return lean_float_array_set_panic(a);
+}
+
+static inline lean_obj_res lean_float_array_set_uniq(lean_obj_arg a, b_lean_obj_arg i, double d) {
+    if (lean_is_scalar(i)) {
+        size_t idx = lean_unbox(i);
+        if (idx < lean_sarray_size(a)) {
+            return lean_float_array_uset_uniq(a, idx, d);
         }
     }
     return lean_float_array_set_panic(a);

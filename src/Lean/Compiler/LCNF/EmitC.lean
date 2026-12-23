@@ -119,6 +119,17 @@ structure Context where
   The parameters of the function that is currently being emitted.
   -/
   currParams : Array (Param .impure) := #[]
+  /--
+  Map from `LetDecl.fvarId` to rewritten exclusive C helper name (e.g. `lean_array_uset_uniq`).
+  -/
+  uniqRewrites : Std.HashMap FVarId String := {}
+  /--
+  For specialized `___uniq` tail-recursive loops: the `(paramIdx, fvarId)` pairs assumed exclusive
+  at `_start:`, the per-tail-call provably-exclusive set, and the fallback exported C function name.
+  -/
+  currUniqParams : Array (Nat × FVarId) := #[]
+  tailCallUniq : Std.HashMap FVarId FVarIdSet := {}
+  currFallbackCName : Option String := none
 
 structure State where
   buf : String := ""
@@ -652,12 +663,13 @@ where
     let ps := sig.params
     withEmitAssignment do
       match getExternAttrData? (← getEnv) fn |>.bind (getExternEntryFor · `c) with
-      | some (.standard _ fn) =>
+      | some (.standard _ cfn) =>
+        let cfn := (← read).uniqRewrites[decl.fvarId]?.getD cfn
         let (_, args) :=
           ps.zip args
             |>.filter (fun (p, _) => !(p.type.isVoid || p.type.isErased))
             |>.unzip
-        emit fn; emit "("
+        emit cfn; emit "("
         for h : i in 0...args.size do
           if i > 0 then emit ", "
           emit args[i]
@@ -744,6 +756,24 @@ def emitTailCall (decl : LetDecl .impure) : EmitM Unit := do
   let .fap _ args := decl.value | unreachable!
   let ps ← getCurrParams
   assert! ps.size == args.size
+  let ctx ← read
+  if let some fallbackName := ctx.currFallbackCName then
+    if !ctx.currUniqParams.isEmpty then
+      let uniqAtCall := ctx.tailCallUniq[decl.fvarId]?.getD {}
+      let mut needCheck : Array FVarId := #[]
+      for (pIdx, _) in ctx.currUniqParams do
+        if let some (Arg.fvar y) := args[pIdx]? then
+          if !uniqAtCall.contains y && !needCheck.contains y then
+            needCheck := needCheck.push y
+      if !needCheck.isEmpty then
+        emit "if (LEAN_UNLIKELY(!("
+        for h : i in 0...needCheck.size do
+          if i > 0 then emit " && "
+          emitCApp1 "lean_is_exclusive" needCheck[i]
+        emitLn "))) {"
+        let (_, nonVoidArgs) := ps.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
+        emit "return "; emit fallbackName; emit "("; emitArgs nonVoidArgs; emitLn ");"
+        emitLn "}"
   let (ps, args) := ps.zip args |>.filter (fun (p, _) => !p.type.isVoid) |>.unzip
   if overwriteParam ps args then
     withEmitBlock do
@@ -974,6 +1004,252 @@ partial def emitCode (code : Code .impure) : EmitM Unit := do
 
 end
 
+/-! ### Static Exclusivity Propagation & Tail-Loop Uniqueness Specialization -/
+
+def uniqMutatorName? : String → Option String
+  | "lean_array_uset"        => some "lean_array_uset_uniq"
+  | "lean_array_fset"        => some "lean_array_fset_uniq"
+  | "lean_array_set"         => some "lean_array_set_uniq"
+  | "lean_array_uswap"       => some "lean_array_uswap_uniq"
+  | "lean_array_fswap"       => some "lean_array_fswap_uniq"
+  | "lean_array_pop"         => some "lean_array_pop_uniq"
+  | "lean_byte_array_uset"   => some "lean_byte_array_uset_uniq"
+  | "lean_byte_array_fset"   => some "lean_byte_array_fset_uniq"
+  | "lean_byte_array_shrink" => some "lean_byte_array_shrink_uniq"
+  | "lean_float_array_uset"  => some "lean_float_array_uset_uniq"
+  | "lean_float_array_fset"  => some "lean_float_array_fset_uniq"
+  | "lean_float_array_set"   => some "lean_float_array_set_uniq"
+  | _                        => none
+
+def alwaysReturnsExclusiveCName : String → Bool
+  | "lean_alloc_array" | "lean_mk_array" | "lean_mk_empty_array_with_capacity"
+  | "lean_copy_expand_array" | "lean_copy_expand_array_nonlinear"
+  | "lean_ensure_exclusive_array" | "lean_array_mark_linear"
+  | "lean_array_uset" | "lean_array_fset" | "lean_array_uswap" | "lean_array_fswap"
+  | "lean_array_push" | "lean_array_pop"
+  | "lean_mk_empty_byte_array" | "lean_byte_array_mk" | "lean_byte_array_replicate"
+  | "lean_byte_array_push" | "lean_byte_array_uset" | "lean_byte_array_fset"
+  | "lean_byte_array_uset_uint16_le" | "lean_byte_array_uset_uint32_le" | "lean_byte_array_uset_uint64_le"
+  | "lean_byte_array_uset_uint16_be" | "lean_byte_array_uset_uint32_be" | "lean_byte_array_uset_uint64_be"
+  | "lean_byte_array_fset_uint16_le" | "lean_byte_array_fset_uint32_le" | "lean_byte_array_fset_uint64_le"
+  | "lean_byte_array_fset_uint16_be" | "lean_byte_array_fset_uint32_be" | "lean_byte_array_fset_uint64_be"
+  | "lean_mk_empty_float_array" | "lean_float_array_mk" | "lean_float_array_push"
+  | "lean_float_array_uset" | "lean_float_array_fset"
+  | "lean_sarray_ensure_exclusive" | "lean_sarray_mark_linear" => true
+  | _ => false
+
+def preservesFirstArgExclusiveCName : String → Bool
+  | "lean_array_set" | "lean_array_swap" | "lean_array_shrink"
+  | "lean_byte_array_set" | "lean_byte_array_shrink"
+  | "lean_float_array_set" => true
+  | _ => false
+
+def preservesArgExclusivityCName : String → Bool
+  | "lean_array_size" | "lean_array_usize" | "lean_array_get_size"
+  | "lean_array_uget" | "lean_array_fget" | "lean_array_get"
+  | "lean_array_get_borrowed" | "lean_array_uget_borrowed" | "lean_array_fget_borrowed"
+  | "lean_array_is_empty"
+  | "lean_sarray_size" | "lean_sarray_eq" | "lean_sarray_dec_eq"
+  | "lean_byte_array_size" | "lean_byte_array_uget" | "lean_byte_array_fget"
+  | "lean_byte_array_get" | "lean_byte_array_get_as_nat" | "lean_byte_array_hash"
+  | "lean_byte_array_uget_uint16_le" | "lean_byte_array_uget_uint32_le" | "lean_byte_array_uget_uint64_le"
+  | "lean_byte_array_uget_uint16_be" | "lean_byte_array_uget_uint32_be" | "lean_byte_array_uget_uint64_be"
+  | "lean_byte_array_fget_uint16_le" | "lean_byte_array_fget_uint32_le" | "lean_byte_array_fget_uint64_le"
+  | "lean_byte_array_fget_uint16_be" | "lean_byte_array_fget_uint32_be" | "lean_byte_array_fget_uint64_be"
+  | "lean_float_array_size" | "lean_float_array_uget" | "lean_float_array_fget" | "lean_float_array_get"
+  | "lean_is_exclusive" | "lean_is_scalar" | "lean_ptr_addr" => true
+  | _ => false
+
+def getExternStandardCName? (env : Environment) (fn : Name) : Option String :=
+  match getExternAttrData? env fn |>.bind (getExternEntryFor · `c) with
+  | some (.standard _ cfn) => some cfn
+  | _ => none
+
+def filterExternArgs (ps : Array (Param .impure)) (args : Array (Arg .impure)) : Array (Arg .impure) :=
+  (ps.zip args).foldl (init := #[]) fun acc (p, a) =>
+    if p.type.isVoid || p.type.isErased then acc else acc.push a
+
+def killArgsFromSet (s : FVarIdSet) (args : Array (Arg .impure)) : FVarIdSet :=
+  args.foldl (init := s) fun acc a =>
+    match a with
+    | .fvar x => acc.erase x
+    | .erased => acc
+
+def intersectFVarSets (a b : FVarIdSet) : FVarIdSet :=
+  a.foldl (init := {}) fun acc x => if b.contains x then acc.insert x else acc
+
+structure UniqAnalysisState where
+  rewrites     : Std.HashMap FVarId String := {}
+  tailCallUniq : Std.HashMap FVarId FVarIdSet := {}
+  jpIncoming   : Std.HashMap FVarId (Array (FVarIdSet × Array (Arg .impure))) := {}
+
+partial def analyzeUniq (currFn : Name) (code : Code .impure) (entryUniq : FVarIdSet) :
+    EmitM UniqAnalysisState := do
+  let (_, st) ← go code entryUniq |>.run {}
+  return st
+where
+  go (code : Code .impure) (uniq : FVarIdSet) : StateRefT UniqAnalysisState EmitM Unit := do
+    match code with
+    | .let decl k =>
+      if let (.fap fn _, .return r) := (decl.value, k) then
+        if decl.fvarId == r && fn == currFn then
+          modify fun s => { s with tailCallUniq := s.tailCallUniq.insert decl.fvarId uniq }
+          return ()
+      let env ← getEnv
+      let uniq' ← match decl.value with
+        | .fap fn args => do
+          let some sig ← getImpureSignature? fn | pure (killArgsFromSet uniq args)
+          match getExternStandardCName? env fn with
+          | some cfn =>
+            let fargs := filterExternArgs sig.params args
+            if preservesArgExclusivityCName cfn then
+              pure uniq
+            else
+              let firstUniq :=
+                match (fargs[0]? : Option (Arg .impure)) with
+                | some (.fvar a) =>
+                  uniq.contains a && !(fargs.extract 1 fargs.size).any (· == .fvar a)
+                | _ => false
+              if firstUniq then
+                if let some ufn := uniqMutatorName? cfn then
+                  modify fun s => { s with rewrites := s.rewrites.insert decl.fvarId ufn }
+              let u1 := killArgsFromSet uniq args
+              if alwaysReturnsExclusiveCName cfn || (firstUniq && preservesFirstArgExclusiveCName cfn) then
+                pure (u1.insert decl.fvarId)
+              else
+                pure u1
+          | none =>
+            if sig.type.isScalar && !sig.params.any (·.type.isVoid) && !isExtern env fn then
+              -- Pure non-extern scalar-returning Lean functions cannot escape borrowed arguments
+              -- (return value is a raw scalar and there is no IO world token).
+              let nonBorrowedArgs := (sig.params.zip args).foldl (init := #[]) fun acc (p, a) =>
+                if p.borrow then acc else acc.push a
+              pure (killArgsFromSet uniq nonBorrowedArgs)
+            else
+              pure (killArgsFromSet uniq args)
+        | .oproj _ _ | .uproj _ _ | .sproj _ _ _ | .isShared _ | .unbox _ | .lit _ | .erased =>
+          pure uniq
+        | .ctor _ args | .pap _ args =>
+          pure (killArgsFromSet uniq args)
+        | .reuse r _ _ args =>
+          pure ((killArgsFromSet uniq args).erase r)
+        | .fvar f args =>
+          pure ((killArgsFromSet uniq args).erase f)
+        | .reset _ x | .box _ x =>
+          pure (uniq.erase x)
+      go k uniq'
+    | .inc x _ _ _ k =>
+      go k (uniq.erase x)
+    | .dec x _ _ _ _ k | .del x k =>
+      go k (uniq.erase x)
+    | .oset _ _ y k =>
+      let uniq' := match y with | .fvar f => uniq.erase f | .erased => uniq
+      go k uniq'
+    | .uset _ _ _ k | .sset _ _ _ _ _ k | .setTag _ _ k =>
+      go k uniq
+    | .cases cs =>
+      for alt in cs.alts do
+        go alt.getCode uniq
+    | .jmp jpId args =>
+      modify fun s =>
+        let arr := s.jpIncoming[jpId]?.getD #[]
+        { s with jpIncoming := s.jpIncoming.insert jpId (arr.push (uniq, args)) }
+    | .jp decl k =>
+      -- All jumps to `decl` live inside `k` (or later jps in `k`), so analyze `k` first.
+      go k uniq
+      let incoming := (← get).jpIncoming[decl.fvarId]?.getD #[]
+      let jpUniq : FVarIdSet :=
+        if incoming.isEmpty then
+          {}
+        else
+          let first := incoming[0]!
+          let base := incoming.foldl (init := first.1) fun acc (u, _) => intersectFVarSets acc u
+          decl.params.size.fold (init := base) fun i _ acc =>
+            let allUniq := incoming.all fun (u, args) =>
+              match (args[i]? : Option (Arg .impure)) with
+              | some (.fvar y) => u.contains y
+              | _ => false
+            if allUniq then acc.insert decl.params[i]!.fvarId else acc
+      go decl.value jpUniq
+    | .return _ | .unreach _ => return ()
+
+structure TailLoopScan where
+  constVars    : FVarIdSet := {}
+  mutatedVars  : FVarIdSet := {}
+  tailCalls    : Array (Array (Arg .impure)) := #[]
+  jpConstParam : Std.HashMap FVarId (Array Bool) := {}
+
+partial def scanTailLoop (currFn : Name) (code : Code .impure) : EmitM TailLoopScan := do
+  let (_, st) ← go code |>.run {}
+  return st
+where
+  go (code : Code .impure) : StateRefT TailLoopScan EmitM Unit := do
+    match code with
+    | .let decl k =>
+      if let (.fap fn args, .return r) := (decl.value, k) then
+        if decl.fvarId == r && fn == currFn then
+          modify fun s => { s with tailCalls := s.tailCalls.push args }
+          return ()
+      let env ← getEnv
+      match decl.value with
+      | .fap fn args =>
+        if args.isEmpty then
+          modify fun s => { s with constVars := s.constVars.insert decl.fvarId }
+        else if let some sig ← getImpureSignature? fn then
+          if let some cfn := getExternStandardCName? env fn then
+            if (uniqMutatorName? cfn).isSome then
+              let fargs := filterExternArgs sig.params args
+              if let some (Arg.fvar a) := fargs[0]? then
+                modify fun s => { s with mutatedVars := s.mutatedVars.insert a }
+      | .lit _ | .erased | .pap _ _ =>
+        modify fun s => { s with constVars := s.constVars.insert decl.fvarId }
+      | _ => pure ()
+      go k
+    | .jp decl k =>
+      go k
+      go decl.value
+    | .jmp jpId args =>
+      let cv := (← get).constVars
+      modify fun s =>
+        let cur := s.jpConstParam[jpId]?.getD (Array.replicate args.size false)
+        let next := args.size.fold (init := cur) fun i _ acc =>
+          let isC := match (args[i]? : Option (Arg .impure)) with | some (.fvar x) => cv.contains x | _ => true
+          if i < acc.size then acc.set! i (acc[i]! || isC) else acc
+        { s with jpConstParam := s.jpConstParam.insert jpId next }
+    | .cases cs =>
+      for alt in cs.alts do go alt.getCode
+    | .inc (k := k) .. | .dec (k := k) .. | .del (k := k) .. | .setTag (k := k) ..
+    | .oset (k := k) .. | .uset (k := k) .. | .sset (k := k) .. => go k
+    | .return _ | .unreach _ => return ()
+
+def findTailLoopUniqParams (decl : Decl .impure) (code : Code .impure) :
+    EmitM (Array (Nat × FVarId)) := do
+  let ps := decl.params
+  if ps.isEmpty || isBoxedName decl.name || decl.name == `main then
+    return #[]
+  let scan ← scanTailLoop decl.name code
+  if scan.tailCalls.isEmpty then
+    return #[]
+  let mut cands : Array (Nat × FVarId) := #[]
+  for h : i in 0...ps.size do
+    let p := ps[i]
+    if !p.borrow && p.type == ImpureType.object && scan.mutatedVars.contains p.fvarId then
+      -- Check every tail call passes a non-constant `ImpureType.object` fvar at position `i`
+      let mut ok := true
+      for args in scan.tailCalls do
+        match (args[i]? : Option (Arg .impure)) with
+        | some (.fvar y) =>
+          if scan.constVars.contains y then
+            ok := false
+          else
+            let yTy ← getType y
+            if yTy != ImpureType.object then
+              ok := false
+        | _ => ok := false
+      if ok then
+        cands := cands.push (i, p.fvarId)
+  return cands
+
 def emitDecl (decl : Decl .impure) : EmitM Unit := do
   let env ← getEnv
   if hasInitAttr env decl.name || isSimpleGroundDecl env decl.name then
@@ -983,6 +1259,41 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
   | .code code =>
     let baseName ← toCName decl.name
     let ps := decl.params
+    let uniqParams ← findTailLoopUniqParams decl code
+    let uniqCName := baseName ++ "___uniq"
+    let hasUniqSpec ← do
+      if uniqParams.isEmpty then
+        pure false
+      else
+        let entrySet := uniqParams.foldl (init := {}) fun acc (_, fv) => acc.insert fv
+        let uniqAnalysis ← analyzeUniq decl.name code entrySet
+        let baseAnalysis ← analyzeUniq decl.name code {}
+        if uniqAnalysis.rewrites.size > baseAnalysis.rewrites.size then
+          -- Emit specialized `static <ret> <baseName>___uniq(...)` before the exported function.
+          emit "static "; emit decl.type.toCType; emit " "; emit uniqCName; emit "("
+          let nonVoidPs := paramsWithoutVoid ps
+          nonVoidPs.size.forM fun i _ => do
+            if i > 0 then emit ", "
+            let p := nonVoidPs[i]
+            emit p.type.toCType; emit " "; emit p.binderName
+          emit ")"
+          withEmitBlock do
+            emitLn "_start:"
+            withReader (fun ctx => {
+              ctx with
+              currFn := decl.name
+              currParams := ps
+              uniqRewrites := uniqAnalysis.rewrites
+              currUniqParams := uniqParams
+              tailCallUniq := uniqAnalysis.tailCallUniq
+              currFallbackCName := some baseName
+            }) do
+              emitCode code
+          pure true
+        else
+          pure false
+
+    let baseAnalysis ← analyzeUniq decl.name code {}
     if ps.isEmpty then
       emit "static "
     else
@@ -997,13 +1308,13 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
     else
       emit baseName
       emit "("
-      let ps := paramsWithoutVoid ps
-      if ps.size > closureMaxArgs && isBoxedName decl.name then
+      let nonVoidPs := paramsWithoutVoid ps
+      if nonVoidPs.size > closureMaxArgs && isBoxedName decl.name then
         emit "lean_object** _args"
       else
-        ps.size.forM fun i _ => do
+        nonVoidPs.size.forM fun i _ => do
           if i > 0 then emit ", "
-          let p := ps[i]
+          let p := nonVoidPs[i]
           emit p.type.toCType; emit " "; emit p.binderName
       emit ")"
 
@@ -1012,9 +1323,22 @@ def emitDecl (decl : Decl .impure) : EmitM Unit := do
         ps.size.forM fun i _ => do
           let p := ps[i]
           emit "lean_object* "; emit p.binderName; emit " = _args["; emit i; emitLn "];"
+      if hasUniqSpec then
+        emit "if (LEAN_LIKELY("
+        for h : i in 0...uniqParams.size do
+          if i > 0 then emit " && "
+          emitCApp1 "lean_is_exclusive" uniqParams[i].2
+        emitLn ")) {"
+        let nonVoidPs := paramsWithoutVoid ps
+        emit "return "; emit uniqCName; emit "("
+        for h : i in 0...nonVoidPs.size do
+          if i > 0 then emit ", "
+          emit nonVoidPs[i].binderName
+        emitLn ");"
+        emitLn "}"
       -- goto marker for tail recursion
       emitLn "_start:"
-      withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps }) do
+      withReader (fun ctx => { ctx with currFn := decl.name, currParams := ps, uniqRewrites := baseAnalysis.rewrites }) do
         emitCode code
 
 def emitFns : EmitM Unit := do
